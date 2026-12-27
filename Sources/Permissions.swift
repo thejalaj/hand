@@ -7,6 +7,13 @@ struct AccessTarget: Equatable, Sendable {
     /// False when the page could not be identified: permission then covers one command only.
     var canRemember = true
 
+    /// What the user is asked.
+    var question: String {
+        if key.hasPrefix("routine|") { return "Run \(title)?" }
+        if key.hasPrefix("ask|") { return "Send \(title)?" }
+        return "Allow Hand to control \(title)?"
+    }
+
     static func app(id: String, name: String) -> AccessTarget {
         AccessTarget(key: "app|" + id, title: name)
     }

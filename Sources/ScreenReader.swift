@@ -15,7 +15,7 @@ enum ScreenReader {
     private static let chromium: Set<String> = [
         "com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser.Browser",
         "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "org.chromium.Chromium"]
-    @MainActor private static var prepared: Set<pid_t> = []
+    @MainActor private static var prepared: [pid_t: Date] = [:]
 
     private static let clickable: Set<String> = [
         "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem",
@@ -26,7 +26,8 @@ enum ScreenReader {
     /// Browsers and Electron apps only describe their contents once asked. Returns true the first time.
     @MainActor @discardableResult
     static func prepare(_ app: NSRunningApplication) -> Bool {
-        guard AXIsProcessTrusted(), prepared.insert(app.processIdentifier).inserted else { return false }
+        guard AXIsProcessTrusted(), prepared[app.processIdentifier] == nil else { return false }
+        prepared[app.processIdentifier] = Date()
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.5)
         AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -36,9 +37,34 @@ enum ScreenReader {
         return true
     }
 
+    /// How much longer an app needs before its description is complete.
+    @MainActor
+    private static func timeToSettle(_ app: NSRunningApplication) -> Double {
+        prepare(app)
+        guard let since = prepared[app.processIdentifier] else { return 0 }
+        return max(0, 0.8 - Date().timeIntervalSince(since))
+    }
+
+    /// Lets browsers and Electron apps stop describing themselves, which costs them memory and battery.
+    @MainActor
+    static func release() {
+        // VoiceOver needs the same descriptions, so never switch them off under it.
+        if NSWorkspace.shared.isVoiceOverEnabled { return }
+        let pids = Array(prepared.keys)
+        prepared = [:]
+        queue.async {
+            for pid in pids {
+                let element = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(element, 0.5)
+                AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanFalse)
+                AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+            }
+        }
+    }
+
     @MainActor
     static func items(in app: NSRunningApplication, _ done: @escaping @MainActor ([ScreenItem]) -> Void) {
-        let wait = prepare(app) ? 0.8 : 0
+        let wait = timeToSettle(app)
         let pid = app.processIdentifier
         queue.asyncAfter(deadline: .now() + wait) {
             var scan = Scan()
@@ -147,6 +173,107 @@ enum ScreenReader {
         }
     }
 
+    // MARK: Chat pages
+
+    @MainActor
+    static func page(in app: NSRunningApplication) async -> URL? {
+        let pid = app.processIdentifier
+        return await withCheckedContinuation { done in queue.async { done.resume(returning: pageURL(of: pid)) } }
+    }
+
+    /// Puts the cursor in the page's message box. False if there is none yet.
+    @MainActor
+    static func focusChatBox(in app: NSRunningApplication) async -> Bool {
+        let pid = app.processIdentifier
+        let spot: CGPoint? = await withCheckedContinuation { done in
+            queue.async {
+                guard let box = chatBox(pid) else { done.resume(returning: nil); return }
+                AXUIElementSetAttributeValue(box.element, "AXFocused" as CFString, kCFBooleanTrue)
+                done.resume(returning: CGPoint(x: box.frame.midX, y: box.frame.midY))
+            }
+        }
+        guard let spot else { return false }
+        // Some pages ignore the request above, so click the box as well.
+        Input.click(.left, at: spot)
+        return true
+    }
+
+    /// What is still in the message box.
+    @MainActor
+    static func chatBoxText(in app: NSRunningApplication) async -> String? {
+        let pid = app.processIdentifier
+        return await withCheckedContinuation { done in
+            queue.async {
+                guard let box = chatBox(pid) else { done.resume(returning: nil); return }
+                var value: CFTypeRef?
+                AXUIElementCopyAttributeValue(box.element, "AXValue" as CFString, &value)
+                done.resume(returning: value as? String)
+            }
+        }
+    }
+
+    /// Everything written on the page in reading order, one line per block, and whether an answer is still being written.
+    @MainActor
+    static func pageText(in app: NSRunningApplication) async -> (text: String, isWriting: Bool)? {
+        let pid = app.processIdentifier
+        return await withCheckedContinuation { done in queue.async { done.resume(returning: readPage(pid)) } }
+    }
+
+    private static func readPage(_ pid: pid_t) -> (text: String, isWriting: Bool)? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let window = Scan.element(app, "AXFocusedWindow") else { return nil }
+        var lines: [String] = [], line = "", isWriting = false, visited = 0
+        let deadline = Date().addingTimeInterval(4)
+        func endLine() { if !line.isEmpty { lines.append(line); line = "" } }
+        func walk(_ element: AXUIElement, inPage: Bool, depth: Int) {
+            visited += 1
+            guard depth < 80, visited < 15_000, Date() < deadline else { return }
+            let node = Node(element)
+            if inPage {
+                if node.role == "AXButton" {
+                    let name = node.label.lowercased()
+                    if name.hasPrefix("stop") && name.count < 30 { isWriting = true }
+                    return
+                }
+                if node.role == "AXTextArea" || node.role == "AXTextField" { return }
+                if node.role == "AXStaticText" { line += (line.isEmpty ? "" : " ") + node.label; return }
+            }
+            let isInline = node.role == "AXLink"
+            if !isInline { endLine() }
+            for child in node.children { walk(child, inPage: inPage || node.role == "AXWebArea", depth: depth + 1) }
+            if !isInline { endLine() }
+        }
+        walk(window, inPage: false, depth: 0)
+        endLine()
+        return (lines.joined(separator: "\n"), isWriting)
+    }
+
+    /// The lowest wide text box inside the page: chat pages keep the message box at the bottom.
+    private static func chatBox(_ pid: pid_t) -> (element: AXUIElement, frame: CGRect)? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let window = Scan.element(app, "AXFocusedWindow"), let area = Node(window).frame else { return nil }
+        var best: (element: AXUIElement, frame: CGRect)?
+        var level: [(element: AXUIElement, inPage: Bool)] = [(window, false)], visited = 0
+        let deadline = Date().addingTimeInterval(2.5)
+        while !level.isEmpty {
+            var below: [(element: AXUIElement, inPage: Bool)] = []
+            for (element, inPage) in level {
+                visited += 1
+                guard visited < 9000, Date() < deadline else { return best }
+                let node = Node(element)
+                if inPage, node.role == "AXTextArea" || node.role == "AXTextField", let frame = node.frame,
+                   frame.width > 180, frame.height > 8, area.contains(CGPoint(x: frame.midX, y: frame.midY)), frame.maxY > (best?.frame.maxY ?? 0) {
+                    best = (element, frame)
+                }
+                for child in node.children { below.append((child, inPage || node.role == "AXWebArea")) }
+            }
+            level = below
+        }
+        return best
+    }
+
     /// Process that owns whatever is under a point, which may not be the front app.
     @MainActor
     static func owner(at point: CGPoint, _ done: @escaping @MainActor (pid_t?) -> Void) {
@@ -172,6 +299,73 @@ enum ScreenReader {
                 if let button = Scan.element(window, "AXCloseButton") { AXUIElementPerformAction(button, "AXPress" as CFString) }
             }
         }
+    }
+
+    // MARK: Tabs
+
+    enum TabResult: Sendable { case moved(String), missing(count: Int), failed }
+
+    /// Moves to a tab. Numbers count in the front window; names are looked for in every window, front one first.
+    /// `sure` raises the bar for a name, for when a wrong guess would be worse than none.
+    @MainActor
+    static func selectTab(_ pick: TabPick, in app: NSRunningApplication, sure: Bool = false, _ done: @escaping @MainActor (TabResult) -> Void) {
+        let wait = timeToSettle(app)
+        let pid = app.processIdentifier
+        queue.asyncAfter(deadline: .now() + wait) {
+            let result = findAndSelect(pick, pid, sure: sure)
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
+        }
+    }
+
+    private static func findAndSelect(_ pick: TabPick, _ pid: pid_t, sure: Bool) -> TabResult {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        var windows = Scan.elements(app, "AXWindows")
+        if let front = Scan.element(app, "AXFocusedWindow") {
+            windows.removeAll { CFEqual($0, front) }
+            windows.insert(front, at: 0)
+        }
+        var count = 0
+        var best: (window: AXUIElement, tab: AXUIElement, title: String, score: Double)?
+        for (i, window) in windows.enumerated() {
+            let tabs = tabs(in: window)
+            if i == 0 { count = tabs.count }
+            let titles = tabs.map(\.title)
+            if case .named(let name) = pick {
+                if let match = TabPick.closest(name, in: titles), match.score > (best?.score ?? 0) {
+                    best = (window, tabs[match.index].element, titles[match.index], match.score)
+                }
+            } else {
+                if let index = pick.index(in: titles) { best = (window, tabs[index].element, titles[index], 1) }
+                break
+            }
+        }
+        guard let best, !sure || best.score >= 0.95 else { return .missing(count: count) }
+        AXUIElementPerformAction(best.window, "AXRaise" as CFString)
+        guard AXUIElementPerformAction(best.tab, "AXPress" as CFString) == .success else { return .failed }
+        return .moved(best.title)
+    }
+
+    /// The tabs of a window from left to right. Looks at the browser's own controls, never inside the page.
+    private static func tabs(in window: AXUIElement) -> [(element: AXUIElement, title: String)] {
+        var found: [(element: AXUIElement, title: String)] = []
+        var visited = 0
+        let deadline = Date().addingTimeInterval(2)
+        func walk(_ element: AXUIElement, inGroup: Bool, depth: Int) {
+            visited += 1
+            guard depth < 30, visited < 4000, Date() < deadline else { return }
+            let node = Node(element)
+            if node.role == "AXWebArea" { return }
+            if node.role == "AXRadioButton" || node.role == "AXTab" {
+                var subrole: CFTypeRef?
+                AXUIElementCopyAttributeValue(element, "AXSubrole" as CFString, &subrole)
+                if inGroup || node.role == "AXTab" || subrole as? String == "AXTabButton" { found.append((element, node.label)) }
+                return
+            }
+            for child in node.children { walk(child, inGroup: inGroup || node.role == "AXTabGroup", depth: depth + 1) }
+        }
+        walk(window, inGroup: false, depth: 0)
+        return found
     }
 
     /// Frame of the front window, if the app reports one.

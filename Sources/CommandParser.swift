@@ -28,10 +28,18 @@ enum Command: Equatable {
     case showNumbers, showGrid, hideOverlay, pick(Int)
     case type(String), key(KeyCombo, Int)
     case openApp(String), website(String), webSearch(String)
+    case tab(TabPick)
+    /// "Go to X": an open tab if one matches, otherwise the website, or a search if there is no address.
+    case goTo(String, address: String?)
     case media(MediaKey, Int)
     case dictation(Bool), scratchThat
-    case sleep, wake, help
+    case sleep, wake, help, update, showHand, quitHand
     case routine(String) // the routine's id
+    case play(Play)
+    case ask(Ask)
+    case paste(CopiedPick), mark(CopiedPick, Bool), showCopied(important: Bool)
+    case showReminders
+    case remind(Remind)
 }
 
 enum CommandParser {
@@ -46,6 +54,8 @@ enum CommandParser {
 
         // Free text must not be cut at the word "then", so handle it first.
         if let typed = parseTyping(words) { return typed }
+        if let ask = Ask.parse(words) { return [.ask(ask)] }
+        if let copied = CopiedCommand.parse(words) { return [copied] }
 
         var result: [Command] = []
         var part: [String] = []
@@ -60,7 +70,10 @@ enum CommandParser {
         for (i, word) in words.enumerated() {
             if clean(word) == "then" {
                 guard flush() else { return nil }
-                if let typed = parseTyping(Array(words[(i + 1)...])) { return result + typed }
+                let rest = Array(words[(i + 1)...])
+                if let typed = parseTyping(rest) { return result + typed }
+                if let ask = Ask.parse(rest) { return result + [.ask(ask)] }
+                if let copied = CopiedCommand.parse(rest) { return result + [copied] }
             } else {
                 part.append(word)
             }
@@ -69,12 +82,24 @@ enum CommandParser {
         return result
     }
 
-    /// If the sentence starts with the wake word, returns the rest; otherwise nil.
-    static func stripWakeWord(_ text: String, wakeWord: String = "computer") -> String? {
-        var words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        if let first = words.first, ["hey", "ok", "okay"].contains(clean(first)) { words.removeFirst() }
-        guard let first = words.first, clean(first) == wakeWord else { return nil }
-        return words.dropFirst().joined(separator: " ")
+    /// What follows the wake word: "" if nothing does, nil if it was not said.
+    /// "Hi hand" counts anywhere in a sentence. Plain "hand" is an ordinary word, so it counts only
+    /// on its own or straight before a command: "hand, scroll down" but not "hand me the pen".
+    static func afterWakeWord(_ text: String) -> String? {
+        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let cleaned = words.map(clean)
+        let names: Set<String> = ["hand", "hands"]
+        let greetings: Set<String> = ["hi", "hey", "hello", "high", "ok", "okay"]
+        if words.count > 1 {
+            for i in stride(from: words.count - 1, to: 0, by: -1) where names.contains(cleaned[i]) && greetings.contains(cleaned[i - 1]) {
+                return words[(i + 1)...].joined(separator: " ")
+            }
+        }
+        // What speech recognition sometimes writes for "hi hand".
+        if ["hi and", "hey and", "high and", "hi end"].contains(cleaned.joined(separator: " ")) { return "" }
+        guard let first = cleaned.first, names.contains(first) else { return nil }
+        let rest = words.dropFirst().joined(separator: " ")
+        return rest.isEmpty || parse(rest) != nil ? rest : nil
     }
 
     /// How long to wait after the last heard word before acting.
@@ -85,8 +110,11 @@ enum CommandParser {
         switch last {
         case .stop: return 0.15
         case .scroll, .autoScroll, .faster, .slower, .media, .showNumbers, .showGrid, .hideOverlay: return 0.45
+        case .play(.number): return 1.0 // "pick a number" may go on: "between 1 and 10"
         case .key, .click, .clickNumber, .pick: return 0.6
         case .type, .webSearch: return 1.3
+        case .remind: return 1.4 // the time often comes last
+        case .ask: return 1.8 // people pause while thinking of a question
         default: return 0.8
         }
     }
@@ -179,7 +207,8 @@ enum CommandParser {
         "new tab": KeyCombo(key: "t", mods: .command), "open new tab": KeyCombo(key: "t", mods: .command),
         "close tab": KeyCombo(key: "w", mods: .command), "reopen tab": KeyCombo(key: "t", mods: [.command, .shift]),
         "next tab": KeyCombo(key: "tab", mods: .control), "previous tab": KeyCombo(key: "tab", mods: [.control, .shift]),
-        "last tab": KeyCombo(key: "tab", mods: [.control, .shift]),
+        "go to next tab": KeyCombo(key: "tab", mods: .control), "go to previous tab": KeyCombo(key: "tab", mods: [.control, .shift]),
+        "switch tab": KeyCombo(key: "tab", mods: .control),
         "new window": KeyCombo(key: "n", mods: .command), "close window": KeyCombo(key: "w", mods: .command),
         "minimize": KeyCombo(key: "m", mods: .command), "minimise": KeyCombo(key: "m", mods: .command),
         "minimize window": KeyCombo(key: "m", mods: .command), "minimise window": KeyCombo(key: "m", mods: .command),
@@ -212,6 +241,13 @@ enum CommandParser {
         "stop dictation": .dictation(false), "stop typing": .dictation(false), "scratch that": .scratchThat,
         "stop listening": .sleep, "go to sleep": .sleep, "sleep": .sleep,
         "wake up": .wake, "start listening": .wake,
+        "check for updates": .update, "check for update": .update, "update hand": .update, "update yourself": .update,
+        "show hand": .showHand, "open hand": .showHand, "show yourself": .showHand,
+        "quit hand": .quitHand, "close hand": .quitHand, "exit hand": .quitHand,
+        "show my reminders": .showReminders, "show reminders": .showReminders, "show my day": .showReminders, "open my reminders": .showReminders,
+        "show copied items": .showCopied(important: false), "show copied": .showCopied(important: false), "show clipboard": .showCopied(important: false),
+        "clipboard history": .showCopied(important: false), "show clipboard history": .showCopied(important: false),
+        "show important items": .showCopied(important: true), "show important": .showCopied(important: true),
         "help": .help, "show commands": .help, "what can i say": .help,
         "volume up": .media(.volumeUp, 3), "louder": .media(.volumeUp, 3), "increase volume": .media(.volumeUp, 3),
         "volume down": .media(.volumeDown, 3), "quieter": .media(.volumeDown, 3), "decrease volume": .media(.volumeDown, 3),
@@ -240,7 +276,7 @@ enum CommandParser {
         defer { userPhrases = saved }
         guard let commands = parse(phrase) else { return false }
         switch commands.first {
-        case .openApp, .website, .webSearch: return false
+        case .openApp, .website, .webSearch, .goTo: return false
         default: return true
         }
     }
@@ -262,6 +298,7 @@ enum CommandParser {
         let phrase = w.filter { !articles.contains($0) }.joined(separator: " ")
         if let id = userPhrases[phrase] { return .routine(id) }
         if let command = fixed[phrase] { return command }
+        if let play = Play.parse(phrase) { return .play(play) }
         if let combo = phraseKeys[phrase] { return .key(combo, 1) }
 
         var counted = w
@@ -269,6 +306,7 @@ enum CommandParser {
             return .key(combo, min(max(n, 1), 50))
         }
 
+        if let pick = TabPick.parse(w) { return .tab(pick) }
         return parseScroll(w) ?? parseClick(w) ?? parseMove(w) ?? parsePress(w) ?? parseOpen(w)
     }
 
@@ -378,7 +416,11 @@ enum CommandParser {
             let rest = w[0] == "search" && w[1] == "for" ? w.dropFirst(2) : w.dropFirst()
             return rest.isEmpty ? nil : .webSearch(rest.joined(separator: " "))
         }
-        if w.count > 2, w[0] == "go", w[1] == "to" { return site(Array(w.dropFirst(2)), force: true) }
+        if w.count > 2, w[0] == "go", w[1] == "to" {
+            let name = w.dropFirst(2).joined(separator: " ")
+            if case .website(let address)? = site(Array(w.dropFirst(2)), force: true) { return .goTo(name, address: address) }
+            return .goTo(name, address: nil)
+        }
         if ["open", "launch", "start"].contains(w[0]) {
             var rest = Array(w.dropFirst())
             if rest.count > 1, ["the"].contains(rest[0]) { rest.removeFirst() }
@@ -441,7 +483,7 @@ enum NameMatcher {
         return false
     }
 
-    private static func distance(_ a: String, _ b: String) -> Int {
+    static func distance(_ a: String, _ b: String) -> Int {
         let a = Array(a), b = Array(b)
         var row = Array(0...b.count)
         for i in 1...a.count {

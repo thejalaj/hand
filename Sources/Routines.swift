@@ -27,7 +27,7 @@ struct RoutineStep: Codable, Equatable {
         case .closeTabs: return "Close all browser tabs"
         case .mute: return "Mute sound"
         case .lock: return "Lock the screen"
-        case .micOff: return "Turn Hand's microphone off"
+        case .micOff: return "Turn Hand off"
         }
     }
 

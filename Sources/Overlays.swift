@@ -2,7 +2,7 @@ import AppKit
 
 /// A transparent window above everything that lets clicks through.
 @MainActor
-private func makeOverlayPanel(frame: NSRect) -> NSPanel {
+func makeOverlayPanel(frame: NSRect) -> NSPanel {
     let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.level = .screenSaver
     panel.isOpaque = false
@@ -163,6 +163,11 @@ final class StatusBubble {
         background.addSubview(dot)
         background.addSubview(label)
         panel.contentView = background
+    }
+
+    func hide() {
+        fadeTimer?.invalidate()
+        panel.orderOut(nil)
     }
 
     func show(_ text: String, _ mood: Mood, for seconds: Double = 2.5) {

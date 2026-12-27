@@ -14,6 +14,8 @@ final class Executor {
     var askPermission: (AccessTarget, String, @escaping @MainActor (PermissionAnswer) -> Void) -> Void = { _, _, done in done(.deny) }
     let permissions = PermissionStore()
     let routines = RoutineStore()
+    let asker = Asker()
+    let clipboard = Clipboard()
 
     private var queue: [Command] = []
     /// Called with the place being highlighted, so the question can move out of the way.
@@ -57,7 +59,7 @@ final class Executor {
         var pause = 0.4
         switch command {
         case .openApp: pause = 1.5
-        case .website, .webSearch: pause = 2.5
+        case .website, .webSearch, .goTo: pause = 2.5
         case .type: pause = 0.1
         default: break
         }
@@ -97,7 +99,7 @@ final class Executor {
 
         switch command {
         // These touch no app: they only stop things, move the pointer, or change the volume.
-        case .stop, .faster, .slower, .moveMouse, .showGrid, .hideOverlay, .media, .dictation, .sleep, .wake, .help:
+        case .stop, .faster, .slower, .moveMouse, .showGrid, .hideOverlay, .media, .dictation, .sleep, .wake, .help, .update, .showHand, .quitHand, .play, .mark, .showCopied, .remind, .showReminders:
             go()
         case .pick where grid != nil, .clickNumber where grid != nil:
             go()
@@ -121,12 +123,19 @@ final class Executor {
         case .routine(let id):
             // One question for the whole list. perform() explains an empty one.
             if routines.steps(id).contains(where: \.enabled) { decide(routines.target(id), nil) } else { go() }
+        case .tab(let pick):
+            // Changing tabs acts on the browser, not on the page, so one permission covers it.
+            guard let app = tabApp(for: pick) else { decide(nil, nil); return }
+            decide(.app(id: app.bundleIdentifier ?? "path:" + (app.bundleURL?.path ?? "unknown"), name: app.localizedName ?? "this app"), app.processIdentifier)
+        case .ask(let ask): decide(ask.target, nil)
+        case .goTo(_, let address):
+            decide(pageTarget("https://" + (address ?? "www.google.com")), nil)
         case .website(let address):
             decide(pageTarget("https://" + address), nil)
         case .webSearch:
             decide(pageTarget("https://www.google.com"), nil)
 
-        case .scroll, .autoScroll, .clickName, .clickNumber, .pick, .showNumbers, .type, .key, .scratchThat:
+        case .scroll, .autoScroll, .clickName, .clickNumber, .pick, .showNumbers, .type, .key, .scratchThat, .paste:
             frontTarget(go, decide)
         }
     }
@@ -202,11 +211,17 @@ final class Executor {
         case .key(let combo, _): return "press " + describe(combo)
         case .openApp(let name): return "open \(name)"
         case .website(let address): return "go to \(address)"
+        case .goTo(let name, _): return "go to \(name)"
+        case .ask(let ask): return ask.summary
+        case .tab(.number(let n)): return "go to tab \(n)"
+        case .tab(.fromEnd(let n)): return n == 1 ? "go to the last tab" : "go to tab \(n) from the end"
+        case .tab(.named(let name)): return "go to the “\(name)” tab"
         case .webSearch(let query): return "search for “\(query)”"
         case .showNumbers: return "show numbers"
         case .holdMouse: return "hold mouse"
         case .releaseMouse: return "release mouse"
         case .scratchThat: return "scratch that"
+        case .paste: return "paste a copied item"
         case .routine(let id): return routines.steps(id).filter(\.enabled).map(\.label).joined(separator: ", ")
         default: return "a command"
         }
@@ -240,6 +255,7 @@ final class Executor {
         case .stop:
             Input.stopAutoScroll()
             Input.releaseMouse()
+            asker.cancel()
             finish(.done("Stopped"))
 
         case .click(let kind):
@@ -276,6 +292,13 @@ final class Executor {
         case .key(let combo, let times):
             Input.press(combo, times: times)
             finish(.done("Pressed " + describe(combo) + (times > 1 ? " ×\(times)" : "")))
+        case .paste(let pick):
+            clipboard.look()
+            guard let item = clipboard.store.find(pick) else {
+                finish(.failed(clipboard.isRemembering ? "No copied item like that. Say “show copied items”" : "Remembering copied items is off")); return
+            }
+            clipboard.paste(item)
+            finish(.done("Pasted “\(item.title.prefix(40))”"))
         case .scratchThat:
             guard let length = typedLengths.popLast() else { finish(.failed("Nothing to remove")); return }
             Input.press(KeyCombo(key: "delete"), times: length)
@@ -283,6 +306,18 @@ final class Executor {
 
         case .openApp(let name): openApp(name, finish)
         case .website(let address): open("https://" + address, "Opening \(address)", finish)
+        case .tab(let pick): goToTab(pick, finish)
+        case .ask(let ask):
+            let front = NSWorkspace.shared.frontmostApplication
+            let browser = front.map { ScreenReader.isBrowser($0.bundleIdentifier ?? "") } == true ? front : runningBrowser()
+            asker.start(ask, in: browser, finish)
+        case .goTo(let name, let address):
+            goToOpenTab(name) { [weak self] title in
+                guard let self else { return }
+                if let title { finish(.done("Moved to “\(title.prefix(40))”")) }
+                else if let address { self.open("https://" + address, "Opening \(address)", finish) }
+                else { self.perform(.webSearch(name), finish) }
+            }
         case .webSearch(let query):
             var parts = URLComponents(string: "https://www.google.com/search")
             parts?.queryItems = [URLQueryItem(name: "q", value: query)]
@@ -293,7 +328,7 @@ final class Executor {
 
         case .routine(let id): runRoutine(id, finish)
 
-        case .dictation, .sleep, .wake, .help:
+        case .dictation, .sleep, .wake, .help, .update, .showHand, .quitHand, .play, .mark, .showCopied, .remind, .showReminders:
             queue = []
             onAppCommand(command)
         }
@@ -523,6 +558,50 @@ final class Executor {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { finish(failed ? .failed("Could not open \(title)") : .done("Opened \(title)")) }
             }
+        }
+    }
+
+    // MARK: Tabs
+
+    /// The front app, or for a name the browser that is running, since names nearly always mean a browser tab.
+    private func tabApp(for pick: TabPick) -> NSRunningApplication? {
+        let front = NSWorkspace.shared.frontmostApplication
+        guard case .named = pick else { return front }
+        return front.map { ScreenReader.isBrowser($0.bundleIdentifier ?? "") } == true ? front : runningBrowser() ?? front
+    }
+
+    private func runningBrowser() -> NSRunningApplication? {
+        let running = NSWorkspace.shared.runningApplications.filter { ScreenReader.isBrowser($0.bundleIdentifier ?? "") }
+        // Prefer the default browser if several are open.
+        let usual = URL(string: "https://example.com").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) }
+        return running.first { $0.bundleURL == usual } ?? running.first
+    }
+
+    private func goToTab(_ pick: TabPick, _ finish: @escaping @MainActor (Outcome) -> Void) {
+        guard let app = tabApp(for: pick) else { finish(.failed("No app in front")); return }
+        ScreenReader.selectTab(pick, in: app) { result in
+            switch result {
+            case .moved(let title):
+                app.activate(options: [])
+                finish(.done("Moved to “\(title.prefix(40))”"))
+            case .failed: finish(.failed("The tab didn't respond"))
+            case .missing(let count):
+                if case .named(let name) = pick { finish(.failed("No open tab like “\(name)”")) }
+                else { finish(.failed(count == 0 ? "No tabs found here" : "There are only \(count) tabs")) }
+            }
+        }
+    }
+
+    /// Looks for an open tab before opening a new one. Calls back with its title, or nil.
+    private func goToOpenTab(_ name: String, _ done: @escaping @MainActor (String?) -> Void) {
+        guard let app = tabApp(for: .named(name)), ScreenReader.isBrowser(app.bundleIdentifier ?? "") else { done(nil); return }
+        // "github dot com" should match a tab called GitHub.
+        var spoken = name.replacingOccurrences(of: " dot ", with: ".")
+        for ending in [".com", ".org", ".in", ".ai", ".io", ".net"] where spoken.hasSuffix(ending) { spoken.removeLast(ending.count) }
+        ScreenReader.selectTab(.named(spoken), in: app, sure: true) { result in
+            guard case .moved(let title) = result else { done(nil); return }
+            app.activate(options: [])
+            done(title)
         }
     }
 

@@ -30,7 +30,7 @@ final class PermissionPanel: NSObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: height))
-        view.addSubview(label(target.key.hasPrefix("routine|") ? "Run \(target.title)?" : "Allow Hand to control \(target.title)?", y: 108 + extra, size: 15, bold: true))
+        view.addSubview(label(target.question, y: 108 + extra, size: 15, bold: true))
         let detail = NSTextField(wrappingLabelWithString: action)
         detail.font = .systemFont(ofSize: 13)
         detail.frame = NSRect(x: 20, y: 84, width: 400, height: 20 + extra)
